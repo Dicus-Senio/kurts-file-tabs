@@ -1,0 +1,7 @@
+/target/
+# Local toolchain paths: copy .cargo/config.toml.example to make your own.
+/.cargo/config.toml
+# Icon drafts made by res/icon/render_icon.py
+/res/icon/_work/
+/res/icon/concepts.png
+/res/icon/kurtsfiletabs_?.ico

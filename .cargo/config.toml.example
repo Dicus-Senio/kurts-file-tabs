@@ -1,0 +1,14 @@
+# Copy this file to config.toml (same folder) and point both paths at your llvm-mingw folder.
+# config.toml itself is not in the repo because the path is different on every PC.
+#
+# llvm-mingw: https://github.com/mstorsjo/llvm-mingw/releases (the "ucrt-x86_64" zip).
+# It does not need to be on PATH.
+[build]
+target = "x86_64-pc-windows-gnullvm"
+
+[target.x86_64-pc-windows-gnullvm]
+linker = "C:\\path\\to\\llvm-mingw-ucrt-x86_64\\bin\\x86_64-w64-mingw32-clang.exe"
+
+[env]
+# build.rs runs windres from this folder's bin\ to compile res\kurtsfiletabs.rc.
+KFT_LLVM_MINGW = "C:\\path\\to\\llvm-mingw-ucrt-x86_64"
