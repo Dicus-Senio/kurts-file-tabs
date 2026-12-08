@@ -26,7 +26,9 @@ One small exe (about 500 KB), no installer, nothing to configure.
   desktop icons show through.
 - **More than one box.** Right-click: New box, Move a tab to another box, Remove this box.
 - **Roll up.** Double-click the empty end of the tab bar (or right-click: Roll up) to fold
-  the box down to just its tabs.
+  the box down to just its tabs. Double-click again to open it.
+
+  ![A box rolled up to just its tab bar](docs/rolled-up.png)
 - **Stays put.** Drag the dotted grab area to move a box, drag an edge to resize it. Boxes
   sit just above the desktop, under your other windows, and come back where you left
   them.
