@@ -2,7 +2,7 @@
 //! module's items (this keeps one shared namespace across the modules).
 
 pub use std::cell::RefCell;
-pub use std::path::PathBuf;
+pub use std::path::{Path, PathBuf};
 pub use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::SeqCst};
 
 pub use crate::files::{Item, wide, wide_path};

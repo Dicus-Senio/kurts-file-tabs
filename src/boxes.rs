@@ -22,6 +22,8 @@ impl App {
             active: 0,
             items: Vec::new(),
             selected: Vec::new(),
+            drop_over: None,
+            missing: false,
             hover: None,
             scroll: 0,
             tab_rects: Vec::new(),
@@ -83,7 +85,9 @@ pub fn create_box_window(s: &Settings) -> Option<(HWND, HWND, HWND)> {
         }
         // Just above the desktop, under every normal window (restack() keeps it there).
         let _ = SetWindowPos(hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        DragAcceptFiles(hwnd, true);
+        if !crate::droptarget::register(hwnd) {
+            DragAcceptFiles(hwnd, true); // move-only fallback (WM_DROPFILES)
+        }
         SetTimer(Some(hwnd), TIMER_HOUSEKEEPING, 2000, None);
         let mut got = RECT::default();
         let _ = GetWindowRect(hwnd, &mut got);
@@ -95,10 +99,10 @@ pub fn create_box_window(s: &Settings) -> Option<(HWND, HWND, HWND)> {
 /// Puts every box on the desktop (at start, and after Explorer restarts). False if the
 /// desktop isn't there yet.
 pub fn open_all_boxes() -> bool {
-    let all: Vec<Settings> = APPS.with(|v| v.borrow().iter().map(|a| a.settings.clone()).collect());
+    let all: Vec<(Settings, PathBuf)> = APPS.with(|v| v.borrow().iter().map(|a| (a.settings.clone(), a.root.clone())).collect());
     CLAIMS.with(|c| c.borrow_mut().clear());
     let mut made = Vec::new();
-    for (i, s) in all.iter().enumerate() {
+    for (i, (s, root)) in all.iter().enumerate() {
         let Some((hwnd, host, defview)) = create_box_window(s) else {
             for h in made {
                 unsafe {
@@ -115,7 +119,7 @@ pub fn open_all_boxes() -> bool {
             }
         });
         // Every box claims its saved tabs before any box looks for unclaimed ones.
-        set_claims(hwnd, &s.order);
+        set_claims(hwnd, root, &s.order);
         made.push(hwnd);
     }
     MAIN_HWND.store(made.first().map(|h| h.0 as isize).unwrap_or(0), SeqCst);
@@ -135,8 +139,16 @@ pub fn refresh_all() {
     }
 }
 
-/// A new box showing `tab` (an existing folder), placed a little down-right of `from`.
+/// A new box showing `tab` (an existing folder in the same folder as box `from`), placed a
+/// little down-right of `from`.
 pub fn add_box(from: HWND, tab: &str) -> Option<HWND> {
+    let root = with_app(from, |a| a.root.clone())?;
+    add_box_in(from, &root, &[tab.to_string()])
+}
+
+/// A new box using folder `root` and showing `tabs` (existing subfolders of it), placed a
+/// little down-right of `from`.
+pub fn add_box_in(from: HWND, root: &Path, tabs: &[String]) -> Option<HWND> {
     let dpi = dpi_of(from);
     let mut s = with_app(from, |a| {
         let off = sc(40, dpi);
@@ -144,22 +156,23 @@ pub fn add_box(from: HWND, tab: &str) -> Option<HWND> {
         s.see_through = a.settings.see_through;
         s
     })?;
-    s.order = vec![tab.to_string()];
-    s.active = tab.to_string();
-    let root = with_app(from, |a| a.root.clone())?;
+    s.order = tabs.to_vec();
+    s.active = tabs.first().cloned().unwrap_or_default();
+    s.folder = Some(root.to_path_buf());
     let (hwnd, host, defview) = create_box_window(&s)?;
-    let mut app = App::new(s, root);
+    let mut app = App::new(s, root.to_path_buf());
     app.hwnd = hwnd;
     app.host = host;
     app.defview = defview;
-    set_claims(hwnd, &[tab.to_string()]);
+    set_claims(hwnd, root, tabs);
     APPS.with(|v| v.borrow_mut().push(app));
+    crate::watch_folder(root);
     with_app(hwnd, |a| {
         a.reload();
         a.settings.save();
     });
     repaint(hwnd);
-    log(&format!("new box for tab {tab}"));
+    log(&format!("new box in {} for tabs {}", root.display(), tabs.join(", ")));
     Some(hwnd)
 }
 
@@ -173,15 +186,43 @@ fn take_tab_settings(s: &mut Settings, name: &str) -> (Vec<(String, TabView)>, V
     (views, orders)
 }
 
-/// Right-click a tab -> Move to -> another box (Some) or a new box (None). The folder stays
-/// where it is; only which box shows it changes. Moving a box's last tab into another box
-/// closes the emptied box.
+/// Right-click a tab -> Move to -> another box (Some) or a new box (None). If both boxes use
+/// the same folder, the tab's folder stays where it is and only which box shows it changes.
+/// If the other box uses a different folder, the tab's folder (with its files) moves there,
+/// after asking. Moving a box's last tab into another box closes the emptied box.
 pub fn move_tab(from: HWND, tab: usize, to: Option<HWND>) {
-    let Some((name, count)) = with_app(from, |a| (a.tabs.get(tab).cloned(), a.tabs.len())) else { return };
+    if folder_missing(from) || to.is_some_and(folder_missing) {
+        return;
+    }
+    let Some((name, count, root)) = with_app(from, |a| (a.tabs.get(tab).cloned(), a.tabs.len(), a.root.clone())) else { return };
     let Some(name) = name else { return };
     if to.is_none() && count <= 1 {
         message("This is the only tab in this box, so it's already in a box of its own.", MB_OK | MB_ICONINFORMATION);
         return;
+    }
+    if let Some(dest_root) = to.and_then(|h| with_app(h, |a| a.root.clone())) {
+        if !files::same_dir(&root, &dest_root) {
+            if dest_root.join(&name).exists() {
+                message(
+                    &format!("The other box's folder already has a tab called \"{name}\".\n\n{}", dest_root.display()),
+                    MB_OK | MB_ICONWARNING,
+                );
+                return;
+            }
+            let q = format!(
+                "The other box keeps its tabs in a different folder.\n\nMove the \"{name}\" folder and its files from\n{}\nto\n{}?",
+                root.display(),
+                dest_root.display()
+            );
+            if message(&q, MB_YESNO | MB_ICONQUESTION) != IDYES {
+                return;
+            }
+            if !files::move_files(from, &[root.join(&name)], &dest_root) || !dest_root.join(&name).exists() {
+                message("The folder couldn't be moved, so the tab stays where it is.", MB_OK | MB_ICONWARNING);
+                refresh_all();
+                return;
+            }
+        }
     }
     let dest = match to {
         Some(h) => h,
@@ -221,68 +262,201 @@ pub fn move_tab(from: HWND, tab: usize, to: Option<HWND>) {
     repaint(dest);
 }
 
-/// Right-click -> New box: asks for a tab name, makes its folder and a box showing it.
+/// Right-click -> New box: asks which folder the new box keeps its tabs in (the Select
+/// Folder window opens with this box's folder filled in, so Select Folder straight away
+/// keeps them together). A folder no box uses yet shows its subfolders as tabs; otherwise
+/// (or if it has none) it asks for the first tab's name and makes that folder.
 pub fn new_box_with_tab(from: HWND) {
-    let Some(name) = ask_text(from, "New box", "Name for the new box's first tab:", "") else { return };
-    let name = match valid_tab_name(&name) {
-        Ok(n) => n,
-        Err(e) => {
-            message(e, MB_OK | MB_ICONWARNING);
-            return;
-        }
+    let Some(root) = with_app(from, |a| a.root.clone()) else { return };
+    let start = root.parent().map(Path::to_path_buf).unwrap_or_else(|| root.clone());
+    let name = root.file_name().map(|n| n.to_string_lossy().into_owned());
+    let Some(picked) = files::pick_folder(Some(from), "Choose the folder for the new box's tabs", &start, name.as_deref())
+    else {
+        return;
     };
-    let Some(dir) = with_app(from, |a| a.root.join(&name)) else { return };
-    if dir.exists() {
-        message(&format!("There's already a tab called \"{name}\"."), MB_OK | MB_ICONWARNING);
-        return;
+    restack(None);
+    let mut tabs = if folder_in_use(&picked) { Vec::new() } else { files::subfolders(&picked) };
+    if tabs.is_empty() {
+        let Some(name) = ask_first_tab(from, "New box", &picked) else { return };
+        tabs = vec![name];
     }
-    if let Err(e) = std::fs::create_dir(&dir) {
-        message(&format!("Couldn't make the folder for that tab:\n{e}"), MB_OK | MB_ICONWARNING);
-        return;
-    }
-    log(&format!("added tab {name}"));
-    if add_box(from, &name).is_none() {
-        message("Couldn't make a new box; the tab is in the first box instead.", MB_OK | MB_ICONWARNING);
+    if add_box_in(from, &picked, &tabs).is_none() {
+        message("Couldn't make a new box.", MB_OK | MB_ICONWARNING);
         refresh_all();
     }
 }
 
-/// Removes box `hwnd` (never the last one). Its tabs and files stay; they show in the first
-/// remaining box. `ask` = ask the user to confirm first.
+/// Asks for a first tab's name and makes that folder in `folder`. None if cancelled or it
+/// couldn't be made (the user has been told why).
+fn ask_first_tab(owner: HWND, title: &str, folder: &Path) -> Option<String> {
+    let name = ask_text(owner, title, "Name for the box's first tab:", "")?;
+    let name = match valid_tab_name(&name) {
+        Ok(n) => n,
+        Err(e) => {
+            message(e, MB_OK | MB_ICONWARNING);
+            return None;
+        }
+    };
+    let dir = folder.join(&name);
+    if dir.exists() {
+        message(&format!("There's already a tab called \"{name}\" in that folder."), MB_OK | MB_ICONWARNING);
+        return None;
+    }
+    if let Err(e) = std::fs::create_dir(&dir) {
+        message(&format!("Couldn't make the folder for that tab:\n{e}"), MB_OK | MB_ICONWARNING);
+        return None;
+    }
+    log(&format!("added tab {name} in {}", folder.display()));
+    Some(name)
+}
+
+/// Right-click -> Change this box's folder: points the box at another folder, either taking
+/// its tab folders (and their files) along, or just showing what's in the new folder. The
+/// box keeps its place, size and transparency (and, when the tabs move, their views).
+/// Also how a box's folder gets "renamed": make the new folder, pick it, move the tabs.
+pub fn change_folder(hwnd: HWND) {
+    let Some((root, tabs)) = with_app(hwnd, |a| (a.root.clone(), a.tabs.clone())) else { return };
+    let start = root.parent().map(Path::to_path_buf).unwrap_or_else(|| root.clone());
+    let name = root.file_name().map(|n| n.to_string_lossy().into_owned());
+    let Some(picked) = files::pick_folder(Some(hwnd), "Choose the new folder for this box's tabs", &start, name.as_deref())
+    else {
+        return;
+    };
+    restack(None);
+    if files::same_dir(&picked, &root) {
+        return; // nothing changes
+    }
+    // A folder inside one of this box's tabs (or the tab itself) can't hold those tabs.
+    let inside_tab = tabs.iter().any(|t| {
+        let tab = root.join(t).to_string_lossy().to_lowercase();
+        let p = picked.to_string_lossy().to_lowercase();
+        p == tab || p.starts_with(&(tab + "\\"))
+    });
+    if inside_tab {
+        message("That folder is one of this box's tabs (or inside one), so it can't hold them.", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    let q = format!(
+        "Point this box at\n{}\n\nYes = move this box's tabs ({}) and their files there.\nNo = leave them where they are and show the tabs in that folder instead.",
+        picked.display(),
+        tabs.join(", ")
+    );
+    // A missing folder has nothing to move: just point the box at the new one.
+    let missing = with_app(hwnd, |a| a.missing).unwrap_or(false);
+    let answer = if missing { IDNO } else { message(&q, MB_YESNOCANCEL | MB_ICONQUESTION) };
+    let new_tabs = if answer == IDYES {
+        let clash: Vec<&String> = tabs.iter().filter(|t| picked.join(t).exists()).collect();
+        if !clash.is_empty() {
+            let names: Vec<&str> = clash.iter().map(|s| s.as_str()).collect();
+            message(
+                &format!("That folder already has a folder called {}, so nothing was moved.", names.join(", ")),
+                MB_OK | MB_ICONWARNING,
+            );
+            return;
+        }
+        let dirs: Vec<PathBuf> = tabs.iter().map(|t| root.join(t)).collect();
+        let ok = files::move_files(hwnd, &dirs, &picked);
+        if !ok || tabs.iter().any(|t| !picked.join(t).exists()) {
+            message(
+                "Not everything could be moved, so the box keeps its old folder.\n\nAnything that did move can be put back with Undo (Ctrl+Z) in Explorer.",
+                MB_OK | MB_ICONWARNING,
+            );
+            refresh_all();
+            return;
+        }
+        log(&format!("moved tabs {} from {} to {}", tabs.join(", "), root.display(), picked.display()));
+        tabs.clone()
+    } else if answer == IDNO {
+        let mut t = if folder_in_use(&picked) { Vec::new() } else { files::subfolders(&picked) };
+        if t.is_empty() {
+            let Some(name) = ask_first_tab(hwnd, "Change this box's folder", &picked) else { return };
+            t = vec![name];
+        }
+        t
+    } else {
+        return;
+    };
+    let moved = answer == IDYES;
+    with_app(hwnd, |a| {
+        a.root = picked.clone();
+        a.settings.folder = Some(picked.clone());
+        if missing {
+            // Most likely the same folder, renamed or moved: keep the tab order and views
+            // (tabs no longer there drop out at the reload; new ones are added).
+        } else {
+            if !moved {
+                // The old tabs' views and icon orders don't belong to the new folder's tabs.
+                a.settings.views.clear();
+                a.settings.icon_orders.clear();
+            }
+            a.settings.order = new_tabs.clone();
+        }
+        a.settings.active = if moved || missing { a.settings.active.clone() } else { new_tabs[0].clone() };
+        a.scroll = 0;
+    });
+    set_claims(hwnd, &picked, &new_tabs);
+    crate::watch_folder(&picked);
+    log(&format!("a box's tabs now live in {}", picked.display()));
+    refresh_all();
+    with_app(hwnd, |a| a.settings.save());
+    repaint(hwnd);
+    // The old folder, if the tabs moved out, nothing is left in it and no box uses it.
+    if moved && !folder_in_use(&root) && files::visible_entries(&root).is_empty() {
+        let q = format!("The old folder is empty now:\n{}\n\nSend it to the Recycle Bin?", root.display());
+        if message(&q, MB_YESNO | MB_ICONQUESTION) == IDYES && !files::recycle(hwnd, &root) {
+            message("Couldn't send the old folder to the Recycle Bin; it's still there.", MB_OK | MB_ICONWARNING);
+        }
+    }
+}
+
+/// Removes box `hwnd` (never the last one). Its tabs and files stay where they are; they
+/// show in the first remaining box that uses the same folder, if there is one.
+/// `ask` = ask the user to confirm first.
 pub fn remove_box(hwnd: HWND, ask: bool) {
     let others: Vec<HWND> = box_windows().into_iter().filter(|h| *h != hwnd).collect();
-    let Some(&heir) = others.first() else {
+    if others.is_empty() {
         if ask {
             message("This is the only box.", MB_OK | MB_ICONINFORMATION);
         }
         return;
-    };
-    let Some(tabs) = with_app(hwnd, |a| a.tabs.clone()) else { return };
+    }
+    let Some((tabs, root)) = with_app(hwnd, |a| (a.tabs.clone(), a.root.clone())) else { return };
+    let heir = others.iter().copied().find(|h| with_app(*h, |a| files::same_dir(&a.root, &root)).unwrap_or(false));
     if ask {
-        let q = format!(
-            "Remove this box?\n\nIts tabs ({}) move to the first box. No files or folders are touched.",
-            tabs.join(", ")
-        );
+        let q = if heir.is_some() {
+            format!(
+                "Remove this box?\n\nIts tabs ({}) move to another box using the same folder. No files or folders are touched.",
+                tabs.join(", ")
+            )
+        } else {
+            format!(
+                "Remove this box?\n\nIts tabs ({}) and their files stay where they are, in\n{}\nbut no box will show them.",
+                tabs.join(", "),
+                root.display()
+            )
+        };
         if message(&q, MB_YESNO | MB_ICONQUESTION) != IDYES {
             return;
         }
     }
-    // Hand the tabs (with their views and icon orders) to the first remaining box.
+    // Hand the tabs (with their views and icon orders) to a remaining box using the same folder.
     let Some(moved) = with_app(hwnd, |a| {
         a.removing = true;
         tabs.iter().map(|t| (t.clone(), take_tab_settings(&mut a.settings, t))).collect::<Vec<_>>()
     }) else {
         return;
     };
-    with_app(heir, |a| {
-        for (t, (views, orders)) in moved {
-            if !a.settings.order.iter().any(|o| o.eq_ignore_ascii_case(&t)) {
-                a.settings.order.push(t);
+    if let Some(heir) = heir {
+        with_app(heir, |a| {
+            for (t, (views, orders)) in moved {
+                if !a.settings.order.iter().any(|o| o.eq_ignore_ascii_case(&t)) {
+                    a.settings.order.push(t);
+                }
+                a.settings.views.extend(views);
+                a.settings.icon_orders.extend(orders);
             }
-            a.settings.views.extend(views);
-            a.settings.icon_orders.extend(orders);
-        }
-    });
+        });
+    }
     unsafe {
         let _ = DestroyWindow(hwnd);
     }
@@ -328,11 +502,80 @@ fn boxes_in_z_order() -> Vec<HWND> {
     out
 }
 
+/// The box the user clicked last, while it's the active window: it sits on top of the other
+/// windows. 0 = none (every box sits just above the desktop).
+static RAISED: AtomicIsize = AtomicIsize::new(0);
+
+/// Clicking a box makes it the active window, on top of the others (Explorer included),
+/// still see-through. When another window becomes active, `on_foreground` puts the boxes
+/// back down just above the desktop.
+pub fn raise(hwnd: HWND) {
+    RAISED.store(hwnd.0 as isize, SeqCst);
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        if GetForegroundWindow() != hwnd {
+            log("a clicked box didn't become the active window");
+        }
+    }
+    start_foreground_watch();
+}
+
+/// Watches which window is active (once, from the first click on a box).
+fn start_foreground_watch() {
+    use windows::Win32::UI::Accessibility::SetWinEventHook;
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, SeqCst) {
+        return;
+    }
+    unsafe {
+        let hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT);
+        if hook.is_invalid() {
+            log("couldn't watch the active window; a clicked box stays on top until the next restack");
+        }
+    }
+}
+
+/// Another program's window became active: the clicked box goes back down with the others.
+/// (Our own menus and dialogs don't count.)
+unsafe extern "system" fn on_foreground(
+    _hook: windows::Win32::UI::Accessibility::HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    _obj: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if RAISED.load(SeqCst) == 0 || hwnd.is_invalid() {
+        return;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == std::process::id() {
+        return;
+    }
+    RAISED.store(0, SeqCst);
+    restack(None);
+}
+
 /// Puts every box just above the desktop, under all normal windows, keeping their order
 /// (with `front`, if given, in front of the other boxes). Each box in turn goes to the
 /// bottom, top one first, so they end up in the same order. As the desktop's own windows
-/// they can't go below it.
+/// they can't go below it. While a clicked box is the active window, it stays on top instead.
 pub fn restack(front: Option<HWND>) {
+    let raised = RAISED.load(SeqCst);
+    if raised != 0 {
+        if box_windows_now().iter().any(|h| h.0 as isize == raised) {
+            unsafe {
+                let _ = SetWindowPos(HWND(raised as _), Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            return;
+        }
+        RAISED.store(0, SeqCst); // that box is gone
+    }
     let mut order = boxes_in_z_order();
     if let Some(f) = front {
         if let Some(i) = order.iter().position(|h| *h == f) {
@@ -351,6 +594,9 @@ pub fn restack(front: Option<HWND>) {
 /// nothing but boxes (and hidden windows). A menu or dialog can lift a box above other
 /// windows; the housekeeping timer puts it back.
 pub fn boxes_settled() -> bool {
+    if RAISED.load(SeqCst) != 0 {
+        return true; // a clicked box is meant to be on top right now
+    }
     let mine = box_windows_now();
     let order = boxes_in_z_order();
     let Some(&top) = order.first() else { return true };

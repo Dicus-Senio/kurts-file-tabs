@@ -50,6 +50,9 @@ pub struct Settings {
     /// How solid the background is, in percent: 100 = solid, 80 / 60 / 40 = see-through
     /// (any 10-100 via Custom...). Text and icons always stay solid.
     pub see_through: u8,
+    /// The folder this box keeps its tabs in (each tab is a subfolder). None only before
+    /// it's known: a settings file from before boxes had their own folder, or a fresh install.
+    pub folder: Option<PathBuf>,
 }
 
 /// How one tab shows its files. Remembered per tab, like Explorer per folder.
@@ -123,6 +126,7 @@ impl Settings {
             icon_orders: Vec::new(),
             col_widths: None,
             see_through: 80,
+            folder: None,
         }
     }
 
@@ -182,6 +186,7 @@ impl Settings {
                     "w" => s.w = n.unwrap_or(s.w),
                     "h" => s.h = n.unwrap_or(s.h),
                     "active" => s.active = v.trim().to_string(),
+                    "folder" if !v.trim().is_empty() => s.folder = Some(PathBuf::from(v.trim())),
                     "order" => s.order = v.split('|').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect(),
                     "rolled" => s.rolled = v.trim() == "1",
                     "seethrough" => s.see_through = n.map(|p| p.clamp(10, 100) as u8).unwrap_or(s.see_through),
@@ -198,7 +203,8 @@ impl Settings {
     /// One box's section of the file.
     fn to_ini(&self) -> String {
         let mut text = format!(
-            "[box]\r\nx={}\r\ny={}\r\nw={}\r\nh={}\r\nrolled={}\r\nseethrough={}\r\nactive={}\r\norder={}\r\n",
+            "[box]\r\nfolder={}\r\nx={}\r\ny={}\r\nw={}\r\nh={}\r\nrolled={}\r\nseethrough={}\r\nactive={}\r\norder={}\r\n",
+            self.folder.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             self.x,
             self.y,
             self.w,
@@ -238,7 +244,7 @@ pub fn save_all() {
     let Some(text) = APPS.with(|v| {
         v.try_borrow().ok().map(|apps| {
             let mut text = String::from(
-                "; Kurts File Tabs settings: one [box] section per box (position in screen pixels).\r\n; Tabs are the folders in Kurts File Tabs beside the Desktop folder; this only\r\n; remembers which box shows them, their order and views.\r\n",
+                "; Kurts File Tabs settings: one [box] section per box (position in screen pixels).\r\n; Each box shows the subfolders of its folder= as tabs; this only remembers which box\r\n; shows them, their order and views.\r\n",
             );
             for a in apps.iter() {
                 text.push_str(&a.settings.to_ini());

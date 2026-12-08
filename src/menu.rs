@@ -22,6 +22,7 @@ pub const ID_SEE_CUSTOM: usize = 30;
 // More than one box.
 pub const ID_NEW_BOX: usize = 10;
 pub const ID_REMOVE_BOX: usize = 11;
+pub const ID_CHANGE_FOLDER: usize = 12;
 pub const ID_MOVE_NEW: usize = 39;
 /// Move the tab to another box: ID_MOVE_TO + that box's place in the other-boxes list.
 pub const ID_MOVE_TO: usize = 40;
@@ -45,17 +46,20 @@ pub fn message(text: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
 // ---------------------------------------------------------------------------
 
 pub fn tool_menu(hwnd: HWND, tab: usize, pt: POINT) {
-    let Some((name, dir)) = with_app(hwnd, |a| (a.tabs[tab].clone(), a.tab_dir(tab))) else { return };
+    let Some((name, dir, root)) = with_app(hwnd, |a| (a.tabs[tab].clone(), a.tab_dir(tab), a.root.clone())) else { return };
     let startup = startup_is_this_exe();
     let rolled = with_app(hwnd, |a| a.settings.rolled).unwrap_or(false);
     let details = with_app(hwnd, |a| a.settings.view_of(&name).details).unwrap_or(false);
     let see_through = with_app(hwnd, |a| a.settings.see_through).unwrap_or(100);
     // The other boxes, and which tabs they show.
-    let others: Vec<(HWND, Vec<String>)> = CLAIMS.with(|c| c.borrow().iter().filter(|(h, _)| *h != hwnd).cloned().collect());
+    let others: Vec<(HWND, Vec<String>)> = CLAIMS.with(|c| c.borrow().iter().filter(|(h, _, _)| *h != hwnd).map(|(h, _, t)| (*h, t.clone())).collect());
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
         let title = wide(&format!("Kurts File Tabs {VERSION}"));
         let _ = AppendMenuW(m, MF_STRING | MF_GRAYED, 0, PCWSTR(title.as_ptr()));
+        // Where this box keeps its tabs (shown only; "Change this box's folder..." changes it).
+        let folder = wide(&format!("Folder: {}", root.display()));
+        let _ = AppendMenuW(m, MF_STRING | MF_GRAYED, 0, PCWSTR(folder.as_ptr()));
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         let open = wide(&format!("Open the \"{name}\" folder"));
         let _ = AppendMenuW(m, MF_STRING, ID_OPEN_FOLDER, PCWSTR(open.as_ptr()));
@@ -83,7 +87,7 @@ pub fn tool_menu(hwnd: HWND, tab: usize, pt: POINT) {
         let _ = AppendMenuW(m, MF_STRING, ID_RENAME, PCWSTR(ren.as_ptr()));
         let rem = wide(&format!("Remove \"{name}\"..."));
         let _ = AppendMenuW(m, MF_STRING, ID_REMOVE, PCWSTR(rem.as_ptr()));
-        // Move this tab to another box or a new one. The folder doesn't move.
+        // Move this tab to another box or a new one. The folder moves only if the other box keeps its tabs in a different folder (it asks first).
         if let Ok(sub) = CreatePopupMenu() {
             for (i, (_, tabs)) in others.iter().enumerate() {
                 let label = wide(&box_label(tabs));
@@ -98,6 +102,7 @@ pub fn tool_menu(hwnd: HWND, tab: usize, pt: POINT) {
         }
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(m, MF_STRING, ID_NEW_BOX, w!("New box..."));
+        let _ = AppendMenuW(m, MF_STRING, ID_CHANGE_FOLDER, w!("Change this box's folder..."));
         if !others.is_empty() {
             let _ = AppendMenuW(m, MF_STRING, ID_REMOVE_BOX, w!("Remove this box..."));
         }
@@ -126,6 +131,7 @@ pub fn tool_menu(hwnd: HWND, tab: usize, pt: POINT) {
             ID_SEE_CUSTOM => ask_transparency(hwnd),
             ID_NEW_BOX => new_box_with_tab(hwnd),
             ID_REMOVE_BOX => remove_box(hwnd, true),
+            ID_CHANGE_FOLDER => change_folder(hwnd),
             ID_MOVE_NEW => move_tab(hwnd, tab, None),
             c if c >= ID_MOVE_TO && c < ID_MOVE_TO + others.len() => move_tab(hwnd, tab, Some(others[c - ID_MOVE_TO].0)),
             ID_EXIT => {
@@ -185,6 +191,12 @@ thread_local! {
 }
 
 pub fn ask_text(owner: HWND, title: &str, prompt: &str, current: &str) -> Option<String> {
+    ask_text_sel(owner, title, prompt, current, -1)
+}
+
+/// Like ask_text, but selects only the first `sel_end` characters (UTF-16 units) of the
+/// current text; -1 selects all of it. Rename uses it to leave the extension unselected.
+pub fn ask_text_sel(owner: HWND, title: &str, prompt: &str, current: &str, sel_end: isize) -> Option<String> {
     static CLASS_DONE: AtomicBool = AtomicBool::new(false);
     unsafe {
         let hinst = GetModuleHandleW(None).ok()?;
@@ -281,8 +293,8 @@ pub fn ask_text(owner: HWND, title: &str, prompt: &str, current: &str) -> Option
         let _ = SetWindowPos(edit, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         child(w!("BUTTON"), w!("OK"), WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), 106, 72, 80, 28, ID_OK);
         child(w!("BUTTON"), w!("Cancel"), WS_TABSTOP, 196, 72, 80, 28, ID_CANCEL);
-        SendMessageW(edit, EM_LIMITTEXT, Some(WPARAM(120)), Some(LPARAM(0)));
-        SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+        SendMessageW(edit, EM_LIMITTEXT, Some(WPARAM(250)), Some(LPARAM(0)));
+        SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(sel_end)));
         let _ = ShowWindow(dlg, SW_SHOWNORMAL);
         let _ = SetForegroundWindow(dlg);
         let _ = SetFocus(Some(edit));

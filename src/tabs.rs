@@ -48,6 +48,27 @@ pub fn reorder_icons(hwnd: HWND, idx: usize) {
     });
 }
 
+/// A file in this box was renamed: keep its place in the tab's own icon order, keep it
+/// selected, and show the new name straight away.
+pub fn renamed_file(hwnd: HWND, old_path: &std::path::Path, new_name: &str) {
+    let old_name = old_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let tab = old_path.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    with_app(hwnd, |a| {
+        if let Some(order) = a.settings.icon_order_of(&tab).cloned() {
+            let order = order.into_iter().map(|n| if n == old_name { new_name.to_string() } else { n }).collect();
+            a.settings.set_icon_order(&tab, order);
+            a.settings.save();
+        }
+        a.reload();
+        for (i, item) in a.items.iter().enumerate() {
+            if let Some(s) = a.selected.get_mut(i) {
+                *s = item.name == new_name;
+            }
+        }
+    });
+    repaint(hwnd);
+}
+
 /// The box's background: 100 = solid, less = see-through.
 pub fn set_see_through(hwnd: HWND, level: u8) {
     with_app(hwnd, |a| {
@@ -104,6 +125,9 @@ pub fn valid_tab_name(name: &str) -> Result<String, &'static str> {
 }
 
 pub fn add_tab(hwnd: HWND) {
+    if folder_missing(hwnd) {
+        return;
+    }
     let Some(name) = ask_text(hwnd, "Add a tab", "Name for the new tab:", "") else { return };
     let name = match valid_tab_name(&name) {
         Ok(n) => n,
@@ -134,6 +158,9 @@ pub fn add_tab(hwnd: HWND) {
 }
 
 pub fn rename_tab(hwnd: HWND, i: usize) {
+    if folder_missing(hwnd) {
+        return;
+    }
     let Some(old) = with_app(hwnd, |a| a.tabs.get(i).cloned()).flatten() else { return };
     let Some(name) = ask_text(hwnd, "Rename tab", "New name for this tab:", &old) else { return };
     let name = match valid_tab_name(&name) {
@@ -190,6 +217,9 @@ pub fn rename_tab(hwnd: HWND, i: usize) {
 /// Removing a tab NEVER deletes files: they go back to the Desktop, then the empty folder
 /// goes to the Recycle Bin.
 pub fn remove_tab(hwnd: HWND, i: usize) {
+    if folder_missing(hwnd) {
+        return;
+    }
     let Some((name, dir, count, ntabs)) = with_app(hwnd, |a| {
         let dir = a.tab_dir(i);
         let count = files::visible_entries(&dir).len();

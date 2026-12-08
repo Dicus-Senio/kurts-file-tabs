@@ -14,6 +14,10 @@ pub const WM_APP_REMOVE_BOX: u32 = WM_APP + 2;
 // ---------------------------------------------------------------------------
 
 pub fn on_drop(hwnd: HWND, hdrop: HDROP) {
+    if with_app(hwnd, |a| a.missing).unwrap_or(true) {
+        unsafe { DragFinish(hdrop) };
+        return; // never re-create a missing folder by dropping into it
+    }
     let mut paths = Vec::new();
     let mut pt = POINT::default();
     unsafe {
@@ -53,9 +57,10 @@ pub fn on_drop(hwnd: HWND, hdrop: HDROP) {
 /// The box window procedure: handles the message, then writes settings.ini if anything
 /// changed (one write with every box in it, once nothing is borrowed).
 pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    // Boxes overlap like windows: the one you click comes in front of the others.
+    // The box you click comes to the top, above other windows too, like any window you click;
+    // clicking another window puts the boxes back down just above the desktop (see raise()).
     if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN) {
-        bring_to_front(hwnd);
+        raise(hwnd);
     }
     let r = unsafe { handle(hwnd, msg, wp, lp) };
     save_all();
@@ -223,7 +228,13 @@ unsafe fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     })
                     .unwrap_or_default();
                     repaint(hwnd);
-                    files::shell_menu(hwnd, &paths, spt);
+                    if files::shell_menu(hwnd, &paths, spt) {
+                        if let Some(p) = paths.first() {
+                            if let Some(new) = files::rename_file(hwnd, p) {
+                                renamed_file(hwnd, p, &new);
+                            }
+                        }
+                    }
                 } else {
                     let t = with_app(hwnd, |a| a.active).unwrap_or(0);
                     tool_menu(hwnd, t, spt);
@@ -454,6 +465,9 @@ unsafe fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     if hwnd.0 as isize == MAIN_HWND.load(SeqCst) && !boxes_settled() {
                         restack(None);
                     }
+                    if hwnd.0 as isize == MAIN_HWND.load(SeqCst) && folders_changed() {
+                        refresh_all();
+                    }
                 }
                 LRESULT(0)
             }
@@ -470,6 +484,7 @@ unsafe fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
             WM_DESTROY => {
                 let _ = KillTimer(Some(hwnd), TIMER_HOUSEKEEPING);
+                crate::droptarget::revoke(hwnd);
                 crate::paint::detach(hwnd);
                 drop_claims(hwnd);
                 // The folder watcher posts to one box: hand that job to another live box.

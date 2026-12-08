@@ -535,7 +535,7 @@ fn draw(g: &mut Gfx, dc: &ID2D1DeviceContext, hwnd: HWND, rc: &RECT) -> windows:
                 pen.fill(&r, TAB_ACTIVE, a_hi);
                 pen.fill(&RECT { left: r.left, top: r.bottom - sc(2, dpi), right: r.right, bottom: r.bottom }, GREEN, 1.0);
             }
-            if a.item_drag.is_some_and(|d| d.moving && d.over_tab == Some(i)) {
+            if a.item_drag.is_some_and(|d| d.moving && d.over_tab == Some(i)) || a.drop_over == Some(i) {
                 // Files dragged over this tab: drop = move them in.
                 pen.fill(&r, HOVER, a_hi);
                 pen.outline(&r, GREEN, sc(2, dpi));
@@ -568,7 +568,12 @@ fn draw(g: &mut Gfx, dc: &ID2D1DeviceContext, hwnd: HWND, rc: &RECT) -> windows:
         let max = max_scroll(rc, dpi, a.items.len(), details);
         a.scroll = a.scroll.clamp(0, max);
         if a.items.is_empty() {
-            pen.text("Drag files here", &f_center, &RECT { left: 0, top: content_top, right: rc.right, bottom: rc.bottom }, DIM);
+            let hint = if a.missing {
+                "This box's folder is missing (renamed, moved or deleted?).\nRight-click -> Change this box's folder..."
+            } else {
+                "Drag files here"
+            };
+            pen.text(hint, &f_center, &RECT { left: 0, top: content_top, right: rc.right, bottom: rc.bottom }, DIM);
         }
         pen.clip(&RECT { left: 1, top: bar.bottom, right: rc.right - 1, bottom: rc.bottom - 1 });
         if details {

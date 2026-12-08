@@ -37,7 +37,11 @@ use windows::core::{Interface, PCSTR, PCWSTR, w};
 
 use crate::log;
 
-pub const APP_FOLDER: &str = "Kurts File Tabs";
+/// Where boxes kept their tabs before each box had its own folder (and where a settings
+/// file from then, with no folder= line, still points).
+pub const LEGACY_FOLDER: &str = "Kurts File Tabs";
+/// The folder suggested on a fresh install, beside the Desktop.
+pub const DEFAULT_FOLDER: &str = "File Tabs";
 pub const FIRST_TAB: &str = "Files";
 
 pub fn wide(s: &str) -> Vec<u16> {
@@ -66,13 +70,14 @@ pub fn desktop_dir() -> PathBuf {
     PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join("Desktop")
 }
 
-/// <Desktop's parent>\Kurts File Tabs (beside the Desktop, never on it), created if needed.
+/// <Desktop's parent>\Kurts File Tabs: the folder of boxes saved before each box had its own
+/// folder (beside the Desktop, never on it), created if needed.
 /// Moves a folder left by older builds (<Desktop>\Kurts File Tabs) here the first time.
-pub fn root_dir() -> PathBuf {
+pub fn legacy_root_dir() -> PathBuf {
     let desktop = desktop_dir();
     let base = desktop.parent().map(Path::to_path_buf).unwrap_or_else(|| desktop.clone());
-    let root = base.join(APP_FOLDER);
-    let old = desktop.join(APP_FOLDER);
+    let root = base.join(LEGACY_FOLDER);
+    let old = desktop.join(LEGACY_FOLDER);
     if old.exists() && !root.exists() {
         // Same drive: a rename, so every file moves at once, intact.
         match std::fs::rename(&old, &root) {
@@ -103,12 +108,86 @@ pub fn root_dir() -> PathBuf {
     root
 }
 
+/// Same folder? (Windows paths ignore letter case; a trailing \ doesn't matter.)
+pub fn same_dir(a: &Path, b: &Path) -> bool {
+    let t = |p: &Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+    t(a) == t(b)
+}
+
+/// The tab folders (visible subfolders) in `root`, A-Z. Unlike list_tabs, makes nothing.
+pub fn subfolders(root: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(root)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.metadata().map(|m| m.is_dir() && !hidden_or_system(&m)).unwrap_or(false))
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort_by_key(|n| n.to_lowercase());
+    names
+}
+
+/// The Windows "Select Folder" window, opened inside `start`. With `name`, that folder
+/// (a subfolder of `start`) is filled in, so Select Folder picks it straight away.
+/// None if cancelled.
+pub fn pick_folder(owner: Option<HWND>, title: &str, start: &Path, name: Option<&str>) -> Option<PathBuf> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Shell::{
+        FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
+        SIGDN_FILESYSPATH,
+    };
+    unsafe {
+        let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dlg.GetOptions().ok()?;
+        dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
+        let t = wide(title);
+        let _ = dlg.SetTitle(PCWSTR(t.as_ptr()));
+        let sp = wide_path(start);
+        if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(sp.as_ptr()), None) {
+            let _ = dlg.SetFolder(&item);
+        }
+        let n = wide(name.unwrap_or(""));
+        if name.is_some() {
+            let _ = dlg.SetFileName(PCWSTR(n.as_ptr()));
+        }
+        dlg.Show(owner).ok()?; // an error here = cancelled
+        let item = dlg.GetResult().ok()?;
+        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = p.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(p.0 as _));
+        (!s.is_empty()).then(|| PathBuf::from(s))
+    }
+}
+
+/// Fresh install: ask where the first box keeps its tab folders. Suggests a "File Tabs"
+/// folder beside the Desktop (made now, so it can be picked; removed again if empty and
+/// not chosen). Cancel = use the suggestion.
+pub fn first_run_folder() -> PathBuf {
+    let desktop = desktop_dir();
+    let base = desktop.parent().map(Path::to_path_buf).unwrap_or_else(|| desktop.clone());
+    let suggested = base.join(DEFAULT_FOLDER);
+    let made = !suggested.exists() && std::fs::create_dir_all(&suggested).is_ok();
+    crate::menu::message(
+        "Welcome to Kurts File Tabs.\n\nEach tab in a box is a folder. Next, choose the folder where this box keeps \
+         its tab folders.\n\nThe suggested \"File Tabs\" folder beside your Desktop is a good choice. Any folder \
+         works, your Desktop included.",
+        windows::Win32::UI::WindowsAndMessaging::MB_OK | windows::Win32::UI::WindowsAndMessaging::MB_ICONINFORMATION,
+    );
+    let chosen = pick_folder(None, "Choose the folder for this box's tabs", &base, Some(DEFAULT_FOLDER)).unwrap_or_else(|| suggested.clone());
+    if made && !same_dir(&chosen, &suggested) && subfolders(&suggested).is_empty() {
+        let _ = std::fs::remove_dir(&suggested);
+    }
+    log(&format!("first run: box folder {}", chosen.display()));
+    chosen
+}
+
 fn hidden_or_system(m: &std::fs::Metadata) -> bool {
     m.file_attributes() & (0x2 | 0x4) != 0
 }
 
 /// Tab names = the subfolders of the root, in the saved order, then any new ones A-Z.
-/// Makes the first tab if there are none.
+/// Makes the first tab if there are none (never the folder itself, if it's missing).
 pub fn list_tabs(root: &Path, order: &[String]) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(root)
         .map(|rd| {
@@ -118,8 +197,9 @@ pub fn list_tabs(root: &Path, order: &[String]) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default();
-    if names.is_empty() {
-        let _ = std::fs::create_dir_all(root.join(FIRST_TAB));
+    if names.is_empty() && root.is_dir() {
+        // Never the box's folder itself: if that's missing, nothing is made in its place.
+        let _ = std::fs::create_dir(root.join(FIRST_TAB));
         names.push(FIRST_TAB.to_string());
     }
     names.sort_by_key(|n| {
@@ -331,6 +411,33 @@ pub fn move_files(owner: HWND, files: &[PathBuf], dest: &Path) -> bool {
     r == 0 && !op.fAnyOperationsAborted.as_bool()
 }
 
+/// Copies `files` into `dest` (right-drag -> Copy here, or Ctrl+drag). Returns false if
+/// nothing was copied or the user cancelled.
+pub fn copy_files(owner: HWND, files: &[PathBuf], dest: &Path) -> bool {
+    if files.is_empty() {
+        return false;
+    }
+    let mut from: Vec<u16> = Vec::new();
+    for f in files {
+        from.extend(f.as_os_str().encode_wide());
+        from.push(0);
+    }
+    from.push(0);
+    let mut to: Vec<u16> = dest.as_os_str().encode_wide().collect();
+    to.extend([0, 0]);
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: owner,
+        wFunc: 2, // FO_COPY
+        pFrom: PCWSTR(from.as_ptr()),
+        pTo: PCWSTR(to.as_ptr()),
+        fFlags: 0x0040 | 0x0200, // FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR
+        ..Default::default()
+    };
+    let r = unsafe { SHFileOperationW(&mut op) };
+    log(&format!("copy {} item(s) to {}: result {r}, aborted {}", files.len(), dest.display(), op.fAnyOperationsAborted.as_bool()));
+    r == 0 && !op.fAnyOperationsAborted.as_bool()
+}
+
 /// Sends `path` to the Recycle Bin (no extra prompt: the caller has already asked). Used for
 /// a removed tab's EMPTIED folder. Not a plain remove_dir: OneDrive marks its folders
 /// read-only, and remove_dir then fails with "Access is denied". The shell copes.
@@ -422,18 +529,25 @@ fn free_pidls(v: Vec<*mut ITEMIDLIST>) {
 }
 
 /// Shows the shell's own right-click menu for `paths` (all in the same folder) at `pt`.
-pub fn shell_menu(hwnd: HWND, paths: &[PathBuf], pt: POINT) {
+/// Returns true if the user picked Rename: the shell leaves renaming to the window that
+/// shows the files (CMF_CANRENAME), so the caller does it (rename_file).
+pub fn shell_menu(hwnd: HWND, paths: &[PathBuf], pt: POINT) -> bool {
+    use windows::Win32::UI::Shell::{CMF_CANRENAME, GCS_VERBW};
+    use windows::core::PSTR;
     let full = pidls_for(paths);
     if full.is_empty() {
-        return;
+        return false;
     }
+    let mut rename = false;
     unsafe {
-        let run = || -> windows::core::Result<()> {
+        let mut run = || -> windows::core::Result<()> {
             let parent: IShellFolder = SHBindToParent(full[0], None)?;
             let children: Vec<*const ITEMIDLIST> = full.iter().map(|p| ILFindLastID(*p) as *const ITEMIDLIST).collect();
             let cm: IContextMenu = parent.GetUIObjectOf(hwnd, &children, None)?;
             let menu = CreatePopupMenu()?;
-            cm.QueryContextMenu(menu, 0, 1, 0x7FFF, 0 /* CMF_NORMAL */).ok()?;
+            // Rename is offered for one file at a time.
+            let flags = if paths.len() == 1 { CMF_CANRENAME } else { 0 /* CMF_NORMAL */ };
+            cm.QueryContextMenu(menu, 0, 1, 0x7FFF, flags).ok()?;
             ACTIVE_MENU.with(|m| *m.borrow_mut() = Some(cm.clone()));
             let _ = SetForegroundWindow(hwnd);
             let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, Some(0), hwnd, None);
@@ -441,6 +555,15 @@ pub fn shell_menu(hwnd: HWND, paths: &[PathBuf], pt: POINT) {
             crate::boxes::restack(None); // the menu lifted the box above other windows
             let _ = DestroyMenu(menu);
             if cmd.0 > 0 {
+                let mut verb = [0u16; 64];
+                let got = cm.GetCommandString((cmd.0 - 1) as usize, GCS_VERBW, None, PSTR(verb.as_mut_ptr() as *mut u8), verb.len() as u32);
+                if got.is_ok() {
+                    let n = verb.iter().position(|c| *c == 0).unwrap_or(verb.len());
+                    if String::from_utf16_lossy(&verb[..n]).eq_ignore_ascii_case("rename") {
+                        rename = true;
+                        return Ok(());
+                    }
+                }
                 let info = CMINVOKECOMMANDINFO {
                     cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32,
                     hwnd,
@@ -457,6 +580,64 @@ pub fn shell_menu(hwnd: HWND, paths: &[PathBuf], pt: POINT) {
         }
     }
     free_pidls(full);
+    rename
+}
+
+/// Characters Windows doesn't allow in a file name.
+const BAD_NAME_CHARS: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
+
+/// Rename one file or folder in a tab, like File Explorer: the name box opens with the
+/// name filled in and only the part before the extension selected. Goes through the
+/// shell (FO_RENAME with Undo), so Ctrl+Z in File Explorer can undo it. Returns the new
+/// name if it was renamed.
+pub fn rename_file(owner: HWND, path: &Path) -> Option<String> {
+    use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONWARNING, MB_OK, MB_YESNO};
+    let old = path.file_name()?.to_string_lossy().to_string();
+    let is_dir = path.is_dir();
+    // Select up to the last dot (not for folders, and not for names like ".gitignore").
+    let sel_end = match old.rfind('.') {
+        Some(i) if i > 0 && !is_dir => old[..i].encode_utf16().count() as isize,
+        _ => -1,
+    };
+    let new = crate::menu::ask_text_sel(owner, "Rename", "New name:", &old, sel_end)?;
+    // Windows drops trailing spaces and dots from names; do the same so we check the real name.
+    let new = new.trim().trim_end_matches(['.', ' ']).to_string();
+    if new.is_empty() || new == old {
+        return None;
+    }
+    if new.contains(BAD_NAME_CHARS) {
+        crate::menu::message("A file name can't contain any of these characters:\n\\ / : * ? \" < > |", MB_OK | MB_ICONWARNING);
+        return None;
+    }
+    let dest = path.with_file_name(&new);
+    // Only the letter case changing is fine; anything else that already exists is not.
+    if dest.exists() && !new.eq_ignore_ascii_case(&old) {
+        crate::menu::message(&format!("There is already a file or folder named \"{new}\" here."), MB_OK | MB_ICONWARNING);
+        return None;
+    }
+    let ext = |n: &str| n.rfind('.').filter(|i| *i > 0).map(|i| n[i..].to_ascii_lowercase());
+    if !is_dir && ext(&old) != ext(&new) {
+        let ask = "If you change a file name extension, the file might become unusable.\n\nAre you sure you want to change it?";
+        if crate::menu::message(ask, MB_YESNO | MB_ICONWARNING) != IDYES {
+            return None;
+        }
+    }
+    let mut from: Vec<u16> = path.as_os_str().encode_wide().collect();
+    from.extend([0, 0]);
+    let mut to: Vec<u16> = dest.as_os_str().encode_wide().collect();
+    to.extend([0, 0]);
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: owner,
+        wFunc: 4, // FO_RENAME
+        pFrom: PCWSTR(from.as_ptr()),
+        pTo: PCWSTR(to.as_ptr()),
+        fFlags: 0x0040, // FOF_ALLOWUNDO
+        ..Default::default()
+    };
+    let r = unsafe { SHFileOperationW(&mut op) };
+    let ok = r == 0 && !op.fAnyOperationsAborted.as_bool() && dest.exists();
+    log(&format!("rename {} -> {new}: result {r}, ok {ok}", path.display()));
+    ok.then_some(new)
 }
 
 /// Drag the selected files out of the box (to the desktop, Explorer...). ALWAYS a move,

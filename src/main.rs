@@ -17,6 +17,7 @@
 mod app;
 mod boxes;
 mod desktop;
+mod droptarget;
 mod files;
 mod layout;
 mod menu;
@@ -49,8 +50,20 @@ fn dpi_aware() {
     }
 }
 
-/// Watches the tool folder (all tabs) and tells the box when anything changes.
-fn start_watcher(root: PathBuf) {
+/// Folders already being watched (one watcher per box folder, however many boxes share it).
+static WATCHED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Watches a box's folder (all its tabs) and tells the boxes when anything changes. Does
+/// nothing if that folder is already watched.
+pub fn watch_folder(root: &std::path::Path) {
+    {
+        let Ok(mut w) = WATCHED.lock() else { return };
+        if w.iter().any(|p| files::same_dir(p, root)) {
+            return;
+        }
+        w.push(root.to_path_buf());
+    }
+    let root = root.to_path_buf();
     std::thread::spawn(move || unsafe {
         let wp = wide_path(&root);
         let Ok(h) = FindFirstChangeNotificationW(
@@ -58,7 +71,11 @@ fn start_watcher(root: PathBuf) {
             true,
             FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE,
         ) else {
-            log("couldn't watch the tool folder; the box won't refresh by itself");
+            log(&format!("couldn't watch {}; its box won't refresh by itself", root.display()));
+            // Forget it, so it's watched once it's there (a missing folder that comes back).
+            if let Ok(mut w) = WATCHED.lock() {
+                w.retain(|p| !files::same_dir(p, &root));
+            }
             return;
         };
         loop {
@@ -68,7 +85,12 @@ fn start_watcher(root: PathBuf) {
                 let _ = PostMessageW(Some(HWND(hw as _)), WM_APP_CHANGED, WPARAM(0), LPARAM(0));
             }
             if FindNextChangeNotification(h).is_err() {
-                log("folder watch stopped");
+                log(&format!("stopped watching {}", root.display()));
+                let _ = windows::Win32::Storage::FileSystem::FindCloseChangeNotification(h);
+                // Forget it, so the folder can be watched again if a box uses it later.
+                if let Ok(mut w) = WATCHED.lock() {
+                    w.retain(|p| !files::same_dir(p, &root));
+                }
                 return;
             }
         }
@@ -90,11 +112,28 @@ fn main() {
         // "start v<version> pid <pid>" so a release script can find this start in the log.
         log(&format!("start v{VERSION} pid {} (Kurts File Tabs)", std::process::id()));
 
-        let boxes = Settings::load_all();
-        let root = files::root_dir();
-        log(&format!("tabs live in {}", root.display()));
-        APPS.with(|v| *v.borrow_mut() = boxes.into_iter().map(|s| App::new(s, root.clone())).collect());
-        start_watcher(root);
+        // Each box's folder: as saved; a box saved before boxes had their own folder uses the
+        // one they all shared; a fresh install asks.
+        let fresh = !Settings::path().exists();
+        let mut boxes = Settings::load_all();
+        for s in boxes.iter_mut() {
+            if s.folder.is_none() {
+                s.folder = Some(if fresh { files::first_run_folder() } else { files::legacy_root_dir() });
+                s.save();
+            }
+        }
+        APPS.with(|v| {
+            *v.borrow_mut() = boxes
+                .into_iter()
+                .map(|s| {
+                    let root = s.folder.clone().unwrap_or_default();
+                    // Not created if missing: the box says it's missing instead (see App::reload).
+                    log(&format!("a box's tabs live in {}", root.display()));
+                    watch_folder(&root);
+                    App::new(s, root)
+                })
+                .collect()
+        });
 
         let inst = GetModuleHandleW(None).unwrap_or_default();
         let class = BOX_CLASS;
