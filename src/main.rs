@@ -18,6 +18,7 @@ mod app;
 mod boxes;
 mod desktop;
 mod droptarget;
+mod stack;
 mod files;
 mod layout;
 mod menu;

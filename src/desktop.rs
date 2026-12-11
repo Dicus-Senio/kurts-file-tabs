@@ -72,5 +72,7 @@ pub fn toggle_roll(hwnd: HWND) {
         let _ = SetWindowPos(hwnd, None, 0, 0, r.right - r.left, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
     with_app(hwnd, |a| a.settings.save());
+    // Boxes stacked under this one slide up under it (or back down to make room).
+    crate::stack::tidy(hwnd);
     log(if rolled { "rolled up" } else { "opened" });
 }

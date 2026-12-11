@@ -86,7 +86,9 @@ unsafe fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 let rolled = with_app(hwnd, |a| a.settings.rolled).unwrap_or(false);
                 // Rolled up: only the width can change.
                 let (l, r) = (pt.x < g, pt.x >= rc.right - g);
-                let (t, b) = if rolled { (false, false) } else { (pt.y < g, pt.y >= rc.bottom - g) };
+                // A box snapped under another keeps its top edge where the stack puts it.
+                let snapped = crate::stack::is_snapped(hwnd);
+                let (t, b) = if rolled { (false, false) } else { (pt.y < g && !snapped, pt.y >= rc.bottom - g) };
                 let code = match (l, r, t, b) {
                     (true, _, true, _) => HTTOPLEFT,
                     (_, true, true, _) => HTTOPRIGHT,
@@ -127,8 +129,19 @@ unsafe fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 mmi.ptMinTrackSize = POINT { x: sc(MIN_W, dpi), y: min_h };
                 LRESULT(0)
             }
+            // Magnet stacking (stack.rs): the boxes under a dragged box come along, a stack
+            // keeps one width, and a dropped box snaps under the box it lands on.
+            WM_MOVING => {
+                crate::stack::on_moving(hwnd, &*(lp.0 as *const RECT));
+                LRESULT(1)
+            }
+            WM_SIZING => {
+                crate::stack::on_sizing(hwnd, &*(lp.0 as *const RECT));
+                LRESULT(1)
+            }
             WM_EXITSIZEMOVE => {
                 save_position(hwnd);
+                crate::stack::on_done(hwnd);
                 LRESULT(0)
             }
             WM_SIZE => {

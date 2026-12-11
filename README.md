@@ -30,6 +30,11 @@ One small exe (about 500 KB), no installer, nothing to configure.
   moves its tabs somewhere else or points it at another folder; Move a tab to another
   box; Remove this box (its files stay where they are). The top of the right-click menu
   shows the box's folder.
+- **Magnet stacking.** Drag a box so its top comes close to another box's bottom: a green
+  line shows where it will go, and on release it snaps underneath, same width. A stack
+  moves with its top box and keeps one width. Roll up a box in a stack and the boxes under
+  it slide up right beneath it, so a whole stack of boxes can fold down to a few thin tab
+  bars. Drag a lower box away to take it out of the stack.
 - **Roll up.** Double-click the empty end of the tab bar (or right-click: Roll up) to fold
   the box down to just its tabs. Double-click again to open it.
 
@@ -91,6 +96,7 @@ The app icon is drawn by `res\icon\render_icon.py` (Python with Pillow).
 |---|---|
 | `src\main.rs` | Start-up, message loop, waiting out an Explorer restart |
 | `src\app.rs` | Per-box state |
+| `src\stack.rs` | Magnet stacking: snapping, one width per stack, sliding up and down |
 | `src\boxes.rs` | Creating, stacking, adding and removing boxes; each box's folder; moving tabs between them |
 | `src\window.rs` | The window procedure: mouse, keyboard, dragging inside the box |
 | `src\droptarget.rs` | Files dropped on a box from outside (move, Ctrl = copy, right-drag = ask) |

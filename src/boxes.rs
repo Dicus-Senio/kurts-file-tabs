@@ -124,6 +124,7 @@ pub fn open_all_boxes() -> bool {
     }
     MAIN_HWND.store(made.first().map(|h| h.0 as isize).unwrap_or(0), SeqCst);
     refresh_all();
+    crate::stack::tidy_all();
     log(&format!("{} box(es) on the desktop", made.len()));
     true
 }
@@ -159,6 +160,7 @@ pub fn add_box_in(from: HWND, root: &Path, tabs: &[String]) -> Option<HWND> {
     s.order = tabs.to_vec();
     s.active = tabs.first().cloned().unwrap_or_default();
     s.folder = Some(root.to_path_buf());
+    s.id = APPS.with(|v| v.borrow().iter().map(|a| a.settings.id).max().unwrap_or(0)) + 1;
     let (hwnd, host, defview) = create_box_window(&s)?;
     let mut app = App::new(s, root.to_path_buf());
     app.hwnd = hwnd;
@@ -457,6 +459,8 @@ pub fn remove_box(hwnd: HWND, ask: bool) {
             }
         });
     }
+    // A box under this one moves up to take its place in the stack.
+    crate::stack::leave(hwnd);
     unsafe {
         let _ = DestroyWindow(hwnd);
     }
@@ -514,6 +518,7 @@ pub fn raise(hwnd: HWND) {
     unsafe {
         let _ = SetForegroundWindow(hwnd);
         let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        crate::stack::bring_stack_forward(hwnd);
         if GetForegroundWindow() != hwnd {
             log("a clicked box didn't become the active window");
         }
@@ -572,6 +577,7 @@ pub fn restack(front: Option<HWND>) {
             unsafe {
                 let _ = SetWindowPos(HWND(raised as _), Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
+            crate::stack::bring_stack_forward(HWND(raised as _));
             return;
         }
         RAISED.store(0, SeqCst); // that box is gone

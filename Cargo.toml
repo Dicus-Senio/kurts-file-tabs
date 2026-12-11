@@ -1,6 +1,6 @@
 [package]
 name = "kurtsfiletabs"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 description = "Kurts File Tabs: a box on the desktop with named tabs, each tab a real folder"
 

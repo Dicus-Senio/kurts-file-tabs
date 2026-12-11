@@ -53,6 +53,10 @@ pub struct Settings {
     /// The folder this box keeps its tabs in (each tab is a subfolder). None only before
     /// it's known: a settings file from before boxes had their own folder, or a fresh install.
     pub folder: Option<PathBuf>,
+    /// This box's number, so another box can say it sits under it (unique, from 1).
+    pub id: u32,
+    /// Snapped under the box with this id (a stack, top to bottom); 0 = on its own.
+    pub under: u32,
 }
 
 /// How one tab shows its files. Remembered per tab, like Explorer per folder.
@@ -127,6 +131,8 @@ impl Settings {
             col_widths: None,
             see_through: 80,
             folder: None,
+            id: 0,
+            under: 0,
         }
     }
 
@@ -189,6 +195,8 @@ impl Settings {
                     "folder" if !v.trim().is_empty() => s.folder = Some(PathBuf::from(v.trim())),
                     "order" => s.order = v.split('|').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect(),
                     "rolled" => s.rolled = v.trim() == "1",
+                    "id" => s.id = v.trim().parse().unwrap_or(0),
+                    "under" => s.under = v.trim().parse().unwrap_or(0),
                     "seethrough" => s.see_through = n.map(|p| p.clamp(10, 100) as u8).unwrap_or(s.see_through),
                     _ => {}
                 }
@@ -197,13 +205,49 @@ impl Settings {
         if boxes.is_empty() {
             boxes.push(Settings::new_box(x, y, w, h));
         }
+        // Every box gets a unique id (older files have none); a link to a box that isn't
+        // there (or to itself, or a loop) is dropped.
+        let mut next = boxes.iter().map(|b| b.id).max().unwrap_or(0);
+        let mut seen = Vec::new();
+        for b in boxes.iter_mut() {
+            if b.id == 0 || seen.contains(&b.id) {
+                next += 1;
+                b.id = next;
+            }
+            seen.push(b.id);
+        }
+        let ids: Vec<(u32, u32)> = boxes.iter().map(|b| (b.id, b.under)).collect();
+        for b in boxes.iter_mut() {
+            let mut cur = b.under;
+            let mut steps = 0;
+            while cur != 0 && cur != b.id && steps <= ids.len() {
+                cur = ids.iter().find(|(i, _)| *i == cur).map(|(_, u)| *u).unwrap_or(u32::MAX);
+                steps += 1;
+            }
+            if b.under != 0 && (cur == b.id || cur == u32::MAX || steps > ids.len()) {
+                b.under = 0;
+            }
+        }
+        // Two boxes under the same box: only the first keeps the link.
+        let mut taken = Vec::new();
+        for b in boxes.iter_mut() {
+            if b.under != 0 {
+                if taken.contains(&b.under) {
+                    b.under = 0;
+                } else {
+                    taken.push(b.under);
+                }
+            }
+        }
         boxes
     }
 
     /// One box's section of the file.
     fn to_ini(&self) -> String {
         let mut text = format!(
-            "[box]\r\nfolder={}\r\nx={}\r\ny={}\r\nw={}\r\nh={}\r\nrolled={}\r\nseethrough={}\r\nactive={}\r\norder={}\r\n",
+            "[box]\r\nid={}\r\nunder={}\r\nfolder={}\r\nx={}\r\ny={}\r\nw={}\r\nh={}\r\nrolled={}\r\nseethrough={}\r\nactive={}\r\norder={}\r\n",
+            self.id,
+            self.under,
             self.folder.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             self.x,
             self.y,
